@@ -20,7 +20,7 @@
   "main": "dist/index.js",
   "homepage": "https://github.com/ammarnajjar/ngrx-graph",
   "dependencies": {
-    "@oclif/core": "^5.1.12",
+    "@oclif/core": "^5.1.15",
     "@oclif/plugin-help": "^7.0.10",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
