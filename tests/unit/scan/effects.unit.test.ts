@@ -1,4 +1,58 @@
+import { makeEdges } from '../../../src/dot/edges';
 import { parseEffectsFromText } from '../../../src/scan/effects';
+
+// The example in #42 repeats effect1$. Check both that input and distinct property names.
+test.each(['effect1$', 'effect2$'])('keeps callback edges separate when the second effect is %s', async second => {
+  const src = `
+    class LoadingStateEffects {
+      private do = (callback: () => Action) => map(() => callback());
+
+      effect1$ = createEffect(() => this.actions$.pipe(ofType(action1), this.do(dispatchAction2)));
+      ${second} = createEffect(() => this.actions$.pipe(ofType(action3), this.do(dispatchAction4)));
+    }
+    function dispatchAction2() {
+      function unused() { return action4(); }
+      return action2();
+    }
+    function dispatchAction4() { return action4(); }
+  `;
+  const { mapping } = await parseEffectsFromText(src);
+  const edges = makeEdges({ allActions: [], fromComponents: {}, fromReducers: {}, fromEffects: mapping });
+  expect(edges.filter(edge => edge.includes(' -> action'))).toEqual(['action1 -> action2', 'action3 -> action4']);
+});
+
+test('only follows the callback invoked by the current class operator and preserves its payload', async () => {
+  const { mapping, loaded } = await parseEffectsFromText(`
+    class Other { private run = (first, second) => map(() => first()); }
+    class E {
+      effect$ = createEffect(() => this.actions$.pipe(ofType(start), this.run(unused, selected)));
+      private run(first, second) { return map(() => second()); }
+    }
+    function unused() { return wrong(); }
+    const selected = () => actions.done({ next: followUp() });
+  `);
+  expect(mapping.effect$.output).toContain('done');
+  expect(mapping.effect$.output).not.toContain('wrong');
+  expect(loaded).toEqual([{ name: 'done', payloadActions: ['followUp'] }]);
+});
+
+test('respects shadowed names and ignores unrelated callbacks', async () => {
+  const { mapping } = await parseEffectsFromText(`
+    function choose() { return wrong(); }
+    class E {
+      private run = cb => map(() => cb());
+      private shadow = cb => map(({ cb }) => cb());
+      effect$ = createEffect(() => {
+        const choose = () => right();
+        return this.actions$.pipe(ofType(start), this.run(choose));
+      });
+      other$ = createEffect(() => this.actions$.pipe(ofType(other), this.shadow(choose), service.run(choose)));
+    }
+  `);
+  expect(mapping.effect$.output).toContain('right');
+  expect(mapping.effect$.output).not.toContain('wrong');
+  expect(mapping.other$.output).not.toContain('wrong');
+});
 
 test('detects ofType inputs and map output actions', async () => {
   const src = `
