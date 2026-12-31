@@ -27,6 +27,44 @@ function processOfTypeCall(n: ts.CallExpression, inputs: Set<string>): void {
   }
 }
 
+function isMapOperator(call: ts.CallExpression) {
+  const op = call.expression;
+  return ts.isIdentifier(op) && /^(map|mergeMap|switchMap|concatMap|exhaustMap)$/.test(op.text);
+}
+
+function returnedCall(fn: ts.Node | undefined) {
+  if (!fn || !ts.isFunctionLike(fn) || !('body' in fn)) return;
+  const body = fn.body;
+  const result = body && ts.isBlock(body) ? body.statements.find(ts.isReturnStatement)?.expression : body;
+  return result && ts.isCallExpression(result) ? result : undefined;
+}
+
+function localChecker(source: ts.SourceFile) {
+  // Bind names in this file only, without loading the application's imports or type libraries.
+  const options = { noResolve: true, noLib: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = () => source;
+  return ts.createProgram([source.fileName], options, host).getTypeChecker();
+}
+
+function resolveOperatorAction(call: ts.CallExpression, checker: ts.TypeChecker) {
+  const member = checker.getSymbolAtLocation(call.expression)?.valueDeclaration;
+  const helper = member && ts.isPropertyDeclaration(member) ? member.initializer : member;
+  const operator = returnedCall(helper);
+  if (!operator || !isMapOperator(operator)) return;
+
+  // For this.helper(fn), follow only the argument invoked by map(() => parameter()).
+  const invoked = returnedCall(operator.arguments[0])?.expression;
+  if (!invoked || !ts.isIdentifier(invoked)) return;
+  const parameter = checker.getSymbolAtLocation(invoked)?.valueDeclaration;
+  if (!parameter || !ts.isParameter(parameter) || parameter.parent !== helper) return;
+
+  const callback = call.arguments[parameter.parent.parameters.indexOf(parameter)];
+  if (!callback) return;
+  const decl = ts.isIdentifier(callback) ? checker.getSymbolAtLocation(callback)?.valueDeclaration : callback;
+  return returnedCall(decl && ts.isVariableDeclaration(decl) ? decl.initializer : decl);
+}
+
 function processMapOperatorCall(
   n: ts.CallExpression,
   outputs: Set<string>,
@@ -126,16 +164,23 @@ function processDispatchCall(
 
 function processNestedCallExpression(
   n: ts.CallExpression,
+  getChecker: () => ts.TypeChecker,
   outputs: Set<string>,
   loaded: Array<{ name: string; payloadActions: string[] }>
 ): void {
+  const isPipe = ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'pipe';
   for (const arg of n.arguments) {
     if (ts.isCallExpression(arg)) {
-      const cal = arg.expression;
+      let action = arg;
+      const target = arg.expression;
+      if (isPipe && ts.isPropertyAccessExpression(target) && target.expression.kind === ts.SyntaxKind.ThisKeyword) {
+        action = resolveOperatorAction(arg, getChecker()) ?? arg;
+      }
+      const cal = action.expression;
       if (ts.isIdentifier(cal) || ts.isPropertyAccessExpression(cal)) {
         const name = ts.isIdentifier(cal) ? cal.text : cal.name.text;
         outputs.add(name);
-        const firstInner = arg.arguments && arg.arguments.length ? arg.arguments[0] : undefined;
+        const firstInner = action.arguments[0];
         if (firstInner && ts.isObjectLiteralExpression(firstInner)) {
           const payloads = extractPayloadActions(firstInner);
           if (payloads.length) loaded.push({ name, payloadActions: payloads });
@@ -147,6 +192,8 @@ function processNestedCallExpression(
 
 export async function parseEffectsFromText(text: string, file = 'file.ts') {
   const sf = createSource(text, file);
+  let checker: ts.TypeChecker | undefined;
+  const getChecker = () => (checker ??= localChecker(sf));
   const res: Record<string, { input: string[]; output: string[] }> = {};
   const loaded: Array<{ name: string; payloadActions: string[] }> = [];
 
@@ -171,11 +218,7 @@ export async function parseEffectsFromText(text: string, file = 'file.ts') {
             processOfTypeCall(n, inputs);
           }
 
-          if (
-            ts.isCallExpression(n) &&
-            ts.isIdentifier(n.expression) &&
-            /^(map|mergeMap|switchMap|concatMap|exhaustMap)$/.test(n.expression.text)
-          ) {
+          if (ts.isCallExpression(n) && isMapOperator(n)) {
             processMapOperatorCall(n, outputs, loaded);
           }
 
@@ -192,7 +235,7 @@ export async function parseEffectsFromText(text: string, file = 'file.ts') {
           }
 
           if (ts.isCallExpression(n)) {
-            processNestedCallExpression(n, outputs, loaded);
+            processNestedCallExpression(n, getChecker, outputs, loaded);
           }
 
           ts.forEachChild(n, walkEffectBody);
@@ -200,9 +243,10 @@ export async function parseEffectsFromText(text: string, file = 'file.ts') {
 
         walkEffectBody(arg || initializer);
 
-        res[propName] = res[propName] ?? { input: [], output: [] };
-        res[propName].input.push(...Array.from(inputs));
-        res[propName].output.push(...Array.from(outputs));
+        // Merging names would connect every input to the outputs of unrelated effects.
+        let key = propName;
+        for (let i = 2; key in res; i++) key = `${propName}#${i}`;
+        res[key] = { input: [...inputs], output: [...outputs] };
         return;
       }
     }
